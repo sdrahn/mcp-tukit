@@ -47,13 +47,357 @@ How it is tested:
 Leap Micro, SL Micro and SLES 16.1 are not tested yet: the openQA
 module for them is in `test/openqa`, not yet scheduled.
 
+## Quick installation
+
+This sets up mcp-tukit behind mcp-gateway on openSUSE MicroOS (or another
+transactional system. Commands that need root rights start with `sudo`; run
+everything else, in particular the test in step 4, as the ordinary user who
+is to use the server (not as root: the role bindings below are for that
+user, and root has none).
+
+Install the **packages from OBS**; do not copy files from a source tree
+onto the machine. mcp-tukit is more than one binary: it comes with an
+SELinux module, a gateway profile with roles, the units for `apply` and
+`reboot`, and a dependency on `tukitd`, and the packages install all of
+that consistently and with the right labels.
+
+Prerequisites:
+
+- **A transactional system**: MicroOS, Leap Micro, SL Micro, or SLES 16.1
+  in immutable mode. A regular Leap or SLES has no `tukitd` and no
+  transactional snapshots, so the server is of no use there (development
+  and the unit tests are fine).
+- **mcp-gateway 1.8.0 or later** (0.2 through 0.5; see the table under
+  [Status](#status)).
+- **SELinux enforcing**, the tested configuration.
+- **A release**: 0.5.0 (branch `release-0.5`) is the stable one; `main` is
+  0.6 in development. Only MicroOS is covered by the functional tests
+  (see [Status](#status)).
+
+### 1. Packages
+
+| Package | Purpose |
+|---|---|
+| `mcp-gateway` (1.8.0 or later) | the gateway: daemon, `mcp-connect`, policy, units |
+| `mcp-gateway-selinux` | SELinux policy of the gateway; pulled in by `mcp-server-tukit-selinux` |
+| `mcp-server-tukit-gateway` | the gateway profile and role definitions for mcp-tukit; pulls in `mcp-server-tukit`, `mcp-server-tukit-selinux` and `transactional-update` |
+| `mcp-gateway-cockpit` | optional: the page of the web console where approvals are decided |
+| `cockpit-ws` | optional, with `mcp-gateway-cockpit`: the web server of Cockpit (`cockpit.socket`); `mcp-gateway-cockpit` pulls in only `cockpit-bridge` |
+| `cockpit-system` | optional, with `mcp-gateway-cockpit`: Cockpit's shell (menu and frame) that shows the pages; without it the browser says "Not found" after the login |
+
+The packages are built in OBS: add the repository of the project that builds
+them, then install everything in **one** transaction and
+reboot. An SELinux module installed in a transaction takes effect at the next
+boot, and a program installed before its module keeps the wrong label.
+
+Add the repository and install the packages in the same transaction (on
+openSUSE MicroOS, which follows Tumbleweed; the repository's key is
+imported on first use):
+
+```bash
+sudo transactional-update run sh -c '
+  zypper addrepo --refresh \
+    https://download.opensuse.org/repositories/home:/sdrahn:/testing/openSUSE_Tumbleweed/ \
+    mcp-testing &&
+  zypper --gpg-auto-import-keys refresh mcp-testing &&
+  zypper --non-interactive install mcp-gateway mcp-server-tukit-gateway mcp-gateway-cockpit cockpit-ws cockpit-system'
+sudo reboot
+```
+
+After the reboot, `zypper lr -u` lists the repository. The repository is
+a testing one (`home:sdrahn:testing`), and its URL is **only temporary**:
+it will change when the packages move to a permanent OBS project.
+
+### 2. Enable the server in the gateway
+
+The gateway accepts a server with a capability (mcp-tukit holds
+`CAP_SYS_ADMIN`, which tukitd requires) only from the administrator's
+directory, so the package does not enable it. Link the profile there (for
+more information see the mcp-gateway user guide, chapter 4, "Servers with a
+capability"):
+
+```bash
+sudo ln -s /usr/share/mcp-gateway/profiles/tukit.yaml /etc/mcp-gateway/servers.d/tukit.yaml
+```
+
+### 3. Configure the gateway
+
+```bash
+# Who may connect to the gateway: members of the group mcp-users
+sudo usermod -aG mcp-users <user>
+
+# Who may do what: bind the user (or a group) to a tukit role.
+# /etc/mcp-gateway/policy/rbac/data.yaml replaces the shipped default as a
+# whole, so start from a copy and add the binding under `bindings:`
+sudo mkdir -p /etc/mcp-gateway/policy/rbac
+sudo cp /usr/share/mcp-gateway/rbac/data.yaml /etc/mcp-gateway/policy/rbac/data.yaml
+sudo vi /etc/mcp-gateway/policy/rbac/data.yaml
+```
+
+```yaml
+bindings:
+  users:
+    <user>: [tukit-operator]    # or tukit-reader: read-only
+```
+
+Replace `<user>` by the user's login name, without the angle brackets.
+
+- `tukit-reader` may call `get_status`, `list_snapshots` and `list_updates`.
+- `tukit-operator` may do that and `refresh_repositories`; every change
+  waits for an approval, and `rollback`, `apply`, `reboot` and
+  `run_in_snapshot` need one each time. Who may approve is set under
+  `approvers:` in the same file (see [Who may do what](#who-may-do-what)).
+
+Start with `tukit-reader` and check the read-only tools; switch to
+`tukit-operator` when they work.
+
+Then start the gateway and check the setup:
+
+```bash
+sudo systemctl enable --now mcp-gateway.service
+sudo mcp-gateway --check       # validates the server definitions and the role data
+sudo mcp-gateway-admin doctor  # types, labels, services
+busctl --system list --activatable | grep tukit   # tukitd must be activatable on the bus
+```
+
+`tukitd` is started by D-Bus on demand and exits when idle, so
+`systemctl status tukitd` shows `inactive (dead)` until the first call;
+that is normal.
+
+`mcp-gateway --check` warns about the capability of the server `tukit`; that
+is expected. After a reboot into a new snapshot, `mcp-gateway-admin doctor`
+also reports a program with the wrong SELinux label and how to fix it.
+
+### 4. Try it with the command line
+
+Log in again as the user from step 3 (the group `mcp-users` takes effect
+then; `id -nG` must list it) and test the connection as that user, not as
+root:
+
+```bash
+( printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  sleep 2
+  printf '%s\n' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_status","arguments":{}}}'
+  sleep 20 ) | mcp-connect --server tukit
+```
+
+`mcp-connect --server tukit` alone looks as if it hangs: it speaks MCP on
+its standard input and output and waits for a client's messages. The test
+above sends them and keeps the input open for 20 seconds (a closed input
+ends the session before the server has started). The answers are the
+server's `initialize` reply, the tools of the user's role and the result of
+`get_status`, for example `Running snapshot 2; snapshot 3 is the default: a
+reboot activates it.` That also starts `tukitd`.
+
+If `tools/list` is empty or `get_status` answers `mcp-gateway: no matching
+permission`, the user holds no role for `tukit`: the binding in step 3 names
+another user, or the test ran as another user (the journal of the gateway
+shows `sub=<user>` for each session; see `sudo journalctl -u mcp-gateway -b`).
+
+To use the server with an agent, and to decide on approvals (the role
+`tukit-operator` needs one for every change). `<gateway_host>` below is the
+host that runs the gateway, the machine installed in steps 1 to 3 (its name
+or address):
+
+1. Enable the web console once, where approvals are decided (it needs
+   `cockpit-ws` and `cockpit-system`, installed in step 1; on a transactional system a package
+   installed later needs another transaction and a reboot):
+
+   ```bash
+   sudo systemctl enable --now cockpit.socket
+   # only if firewalld is installed and running (systemctl is-active firewalld)
+   # and the console is reached from another host:
+   sudo firewall-cmd --permanent --add-service=cockpit && sudo firewall-cmd --reload
+   ```
+
+2. Ask for the installation of a package directly, as the user from step 3
+   (not as root), with a call that stands in for an MCP client. Replace
+   `package_name` by the package to install:
+
+   ```bash
+   PKG=package_name
+   ( printf '%s\n' \
+     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}' \
+     '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+     sleep 2
+     printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pkg_install","arguments":{"packages":["'"$PKG"'"]}}}'
+     sleep 300 ) | mcp-connect --server tukit
+   ```
+
+   The call waits for an approval and prints nothing more until it is
+   decided. Leave it running and go on in a browser (a request that is not
+   decided within the `approval_timeout`, 2 minutes by default, ends
+   without the change: open the page of the next item first, if you need the time).
+3. Open `https://<gateway_host>:9090` in a browser, log in, and decide on the
+   request in the section "MCP Gateway" (tab "Approvals"). Without a
+   browser, in a second terminal as the same user:
+   `mcp-gateway-admin approvals watch`, then
+   `mcp-gateway-admin approvals approve <ID>`.
+4. After the approval, the change is made in a new snapshot, and the
+   answer of the call (`"isError":false`) appears in the terminal of
+   item 2. The running system stays as it is until the snapshot is
+   activated.
+5. Activate the snapshot with a reboot (`sudo reboot`), or let an agent
+   call the tool `reboot` (or, without a reboot, `apply`); each of them
+   needs an approval of its own, decided as in item 3. `get_status` shows
+   `reboot_pending` as long as the new snapshot is not active.
+
+For an agent such as Claude Code that does the same on its own, see
+[5. Try it with Claude Code](#5-try-it-with-claude-code).
+
+### 5. Try it with Claude Code
+
+[Claude Code](https://claude.com/claude-code) is an MCP client: it starts
+`mcp-connect --server tukit` itself and speaks MCP with it, so the command
+is not run by hand (alone, it only waits for a client's messages). This
+shows how an agent installs a package through the gateway. Run Claude Code
+on the machine, as the user bound to the role `tukit-operator` in step 3
+(not as root).
+
+1. Register the server once, for this user:
+
+   ```bash
+   claude mcp add --scope user tukit -- mcp-connect --server tukit
+   claude mcp list
+   ```
+
+   `claude mcp list` shows `tukit` and whether it is connected; inside
+   Claude Code the command `/mcp` shows the same. Claude Code names the
+   server's tools `mcp__tukit__<tool>`, for example `mcp__tukit__pkg_install`.
+2. Prepare the approval: open `https://<gateway_host>:9090`, section "MCP
+   Gateway", tab "Approvals" in a browser (item 1 of step 4 enables the
+   console), or run `mcp-gateway-admin approvals watch` in a
+   second terminal.
+3. Start Claude Code and ask for the installation, for example:
+
+   ```
+   Install the package <package_name> with the tukit server.
+   ```
+
+   Claude Code asks first whether it may use the tool
+   `mcp__tukit__pkg_install` (its own permission, independent of the
+   gateway). Allow it for this call.
+4. The gateway holds the call until an approval is decided: Claude Code
+   shows the tool as running. Decide in Cockpit (look at the package in the
+   arguments first) or with `mcp-gateway-admin approvals approve <ID>`
+   within the `approval_timeout`, 2 minutes by default.
+5. After the approval, the package is installed in a new snapshot and Claude
+   Code reports the result. Ask for `get_status`: `reboot_pending` is
+   `true`, and the new snapshot takes effect at the next boot.
+6. Activate it. Ask Claude Code to reboot, which needs an approval of its
+   own (decided as in item 4), or reboot yourself with `sudo reboot`.
+
+The two permissions are separate on purpose: Claude Code's question is the
+agent's own, the gateway's approval is decided by a person the policy names,
+and an agent cannot see or influence it. A user with the role
+`tukit-reader` sees only the reading tools and cannot install anything.
+
+**Claude Code on another machine.** Claude Code need not run on the test
+machine: it can start `mcp-connect` there through SSH (mcp-gateway user
+guide, chapter 5, "From another machine, over SSH"). `ssh` carries the
+standard input and output, and the gateway sees the account SSH logs in
+as, like a local user, so that account needs the role from step 3. Nothing
+but SSH is needed.
+
+1. On the machine with Claude Code (not on the test machine), set up a key
+   that logs in without a question (the agent cannot answer a password
+   prompt), and log in once by hand so that the host key is known.
+   `<user>` is the user with the role from step 3 and `<gateway_host>` the
+   machine that runs the gateway (the test machine). If the machine has no key yet,
+   create one first with `ssh-keygen -t ed25519`:
+
+   ```bash
+   ssh-copy-id <user>@<gateway_host>
+   ssh -o BatchMode=yes <user>@<gateway_host> mcp-connect --version
+   ```
+
+   The second command must print a version without asking anything.
+2. Register the server with `ssh` instead of `mcp-connect`, with the full
+   path of `ssh` (here `/usr/bin/ssh`) and `-T` (no terminal, so that only
+   MCP passes):
+
+   ```bash
+   claude mcp add --scope user tukit -- /usr/bin/ssh -T -o BatchMode=yes <user>@<gateway_host> mcp-connect --server tukit
+   claude mcp list
+   ```
+3. On the machine with Claude Code, start it and ask for the installation
+   of a package, as in the first list above (for example "Install the package
+   `<package_name>` with the tukit server"). Claude Code asks first whether it
+   may use `mcp__tukit__pkg_install`; allow it. The call now waits for an
+   approval of the gateway.
+4. On the gateway host, decide on it before the `approval_timeout` (2 minutes
+   by default) ends: in Cockpit at `https://<gateway_host>:9090` (section
+   "MCP Gateway", tab "Approvals"), or in a terminal there with
+   `mcp-gateway-admin approvals watch` and `approve <ID>`. The agent cannot
+   decide on it, and the approval is not asked on the machine with Claude
+   Code.
+5. Claude Code reports the result after the approval. As in the first
+   list above, `get_status` shows `reboot_pending`, and the new snapshot takes
+   effect at the next boot (reboot on the gateway host).
+
+Every connection is one SSH session: closing Claude Code ends it, and the
+gateway ends the MCP session with it.
+
+See [Behind mcp-gateway](#behind-mcp-gateway) for the details of the
+profile, the roles and SELinux.
+
+## Testing from Source Tree
+
+To test `main` or another branch, build the packages from the source tree
+(`packaging/suse/mcp-server-tukit.spec`, with `osc build` or in a home
+project on OBS; see [packaging/suse](packaging/suse/README.md)) instead of
+distributing files by hand. The installation then stays the same as in
+[Quick installation](#quick-installation), and the SELinux labels are right.
+
 ## How it works
 
 ```
-agent ──MCP──▶ mcp-gateway ──stdio──▶ mcp-server-tukit ──D-Bus──▶ tukitd ──▶ snapshot (zypper, chrooted)
-               policy, approvals       mcpsrv_tukit_t                unconfined_service_t
-                                       root, CAP_SYS_ADMIN only      (root)
+agent ──MCP──▶ mcp-connect --server tukit
+                  │ 1. opens /run/mcp-gateway/mcp.sock
+                  │ 2. sends mcp-gateway/hello {"server":"tukit"}
+                  ▼
+               mcp-gateway (policy, approvals)
+                  │ 3. identifies the user through the kernel (uid, SELinux)
+                  │ 4. looks up "tukit" in servers.d, checks the policy
+                  │ 5. starts mcp-server-tukit in the sandbox (systemd unit)
+                  ▼ MCP over stdio
+               mcp-server-tukit ──D-Bus──▶ tukitd
+               mcpsrv_tukit_t              unconfined_service_t
+               root, CAP_SYS_ADMIN only    (root)
+                                           │ zypper, chrooted
+                                           ▼
+                                           snapshot
 ```
+
+The arrows are different connections:
+
+- **MCP** (Model Context Protocol) says *what* is spoken: JSON-RPC 2.0
+  messages such as `tools/list` and `tools/call`. **stdio** says *how* it
+  is carried: the standard input and output of a process, one JSON message
+  per line. "MCP over stdio" is the protocol over that carrier; MCP also
+  runs over HTTP.
+- **agent to `mcp-connect`:** the agent (the MCP client, for example Claude
+  Code) starts `mcp-connect --server tukit` as a child process and speaks
+  MCP with it over its stdin and stdout.
+- **`mcp-connect` to `mcp-gateway`:** over the gateway's Unix socket
+  `/run/mcp-gateway/mcp.sock`, with the same lines of JSON-RPC.
+  `mcp-connect` first sends the notification `mcp-gateway/hello` with the
+  server's name (the protocol itself names no server: the connection does),
+  and then only copies bytes in both directions. The gateway takes the
+  user from the kernel (the socket's peer credentials), not from anything
+  the client sends.
+- **`mcp-gateway` to `mcp-server-tukit`:** also MCP over stdio, but not a
+  plain pipe. The gateway is an MCP proxy that ends the client's session,
+  decides on every message (policy, approvals) and opens its own MCP
+  session to the server. It starts the server on the first call as a
+  transient systemd service in the sandbox, with its stdin and stdout on
+  one end of a socket pair that the gateway holds.
+- **`mcp-server-tukit` to `tukitd`:** not MCP: D-Bus calls on the system
+  bus. `tukitd` makes the snapshot.
 
 The server does **none of the privileged work itself**. Every tool is a
 call to tukitd (`org.opensuse.tukit` on the system bus), which creates
@@ -194,8 +538,8 @@ from the administrator's directory, so installing the package never
 creates one. Enable it by linking the definition there:
 
 ```bash
-ln -s /usr/share/mcp-gateway/profiles/tukit.yaml /etc/mcp-gateway/servers.d/tukit.yaml
-systemctl reload mcp-gateway.service
+sudo ln -s /usr/share/mcp-gateway/profiles/tukit.yaml /etc/mcp-gateway/servers.d/tukit.yaml
+sudo systemctl reload mcp-gateway.service
 ```
 
 ### Who may do what
@@ -251,8 +595,8 @@ before its module keeps the wrong label (gateway user guide, chapter 2,
 labels.
 
 ```bash
-transactional-update pkg install mcp-gateway mcp-server-tukit-gateway
-reboot
+sudo transactional-update pkg install mcp-gateway mcp-server-tukit-gateway
+sudo reboot
 ```
 
 ## Building
